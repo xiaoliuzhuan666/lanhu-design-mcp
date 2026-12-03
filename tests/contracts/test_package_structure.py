@@ -1,4 +1,4 @@
-"""验证 v0.2.0 的领域包结构，不允许旧模块重新出现。"""
+"""验证 v0.3.0 的领域包结构，不允许旧模块重新出现。"""
 
 from importlib.util import find_spec
 from pathlib import Path

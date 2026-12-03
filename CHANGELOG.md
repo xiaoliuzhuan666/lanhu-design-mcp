@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.0 - 2026-12-02
+
+### Added
+- 新增 `auth/ego.py`：通过 `ego-browser nodejs` 在同一浏览器上下文读取蓝湖 Cookie，直接复用 ego lite 里的登录态，无需另开 Chrome Profile 重新登录。
+- 新增 `netenv.py`：发送请求前规范化代理环境变量，修掉 `NO_PROXY` 含 `[::1]` 时 httpx 抛 `InvalidURL: Invalid port ':1]'` 导致的登录态误判。
+- 新增 CLI `lanhu-design-mcp auth open`：在 ego lite 中打开蓝湖页面，就地复用或补完登录。
+- `lanhu_health_check` 增加 `authSource` 字段，标明当前优先来源与 ego-browser 路径。
+
+### Changed
+- 认证顺序改为 EgoLite 优先、托管 Chrome Profile 回退；`CookieSource` 增加 `ego_lite`，`status()` 的 `source` 反映实际命中来源。
+- EgoLite 路径不再受 macOS 平台闸门限制，托管路径仍限 macOS。
+- 登录轮询抽出 `_poll_session()`，托管 Chrome 继续持有浏览器锁，EgoLite 路径不占锁。
+
+### Fixed
+- 代理环境不可解析时，验证器会把网络失败误判成"未登录"。
+
 ## [0.2.0] - 2026-07-19
 
 ### Changed

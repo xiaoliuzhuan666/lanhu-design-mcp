@@ -45,11 +45,11 @@ def test_removed_dependencies_are_absent():
     assert "playwright>=1.50.0" in text
 
 
-def test_public_versions_are_0_2_0():
+def test_versions_match():
     project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     server = json.loads(Path("server.json").read_text(encoding="utf-8"))
     init_text = Path("src/lanhu_design_mcp/__init__.py").read_text(encoding="utf-8")
-    expected = "0.2.0"
+    expected = "0.3.0"
     assert project["project"]["version"] == expected
     assert server["version"] == expected
     assert server["packages"][0]["version"] == expected
@@ -80,13 +80,13 @@ def test_readme_contains_only_current_onboarding():
 
     # 关键 onboarding 内容必须存在
     onboarding = (
-        "pip install lanhu-design-mcp",
+        "uv tool install --from git+https://github.com/xiaoliuzhuan666/lanhu-design-mcp.git",
         "lanhu-design-mcp auth login",
         "macOS",
         "Google Chrome",
         "cc-switch",
         '"type": "stdio"',
-        '"args": []',
+        '"--isolated"',
     )
     assert all(item in readme for item in onboarding)
 
@@ -111,8 +111,10 @@ def test_readme_contains_only_current_onboarding():
     cfg = json.loads(m.group(1))
     server = cfg["mcpServers"]["lanhu-design-mcp"]
     assert server["type"] == "stdio"
-    assert server["command"] == "/Users/your-name/.local/bin/lanhu-design-mcp"
-    assert server["args"] == []
+    assert server["command"] == "uvx"
+    assert server["args"] == [
+        "--isolated", "--from", "git+https://github.com/xiaoliuzhuan666/lanhu-design-mcp.git", "lanhu-design-mcp",
+    ]
 
 
 def test_local_agent_state_is_ignored():

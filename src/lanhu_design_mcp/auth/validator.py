@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from ..netenv import sanitize_proxy_env
+
 
 class SessionValidator(Protocol):
     """蓝湖：会话验证协议。"""
@@ -23,6 +25,9 @@ class HttpSessionValidator:
     async def validate(self, cookie_header: str) -> bool:
         """向蓝湖账号端点发送请求验证Cookie会话有效性。"""
         import httpx
+
+        # 蓝湖：先规范化代理环境，清掉 httpx 无法解析的 NO_PROXY 条目
+        sanitize_proxy_env()
 
         try:
             async with httpx.AsyncClient(

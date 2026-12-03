@@ -1,4 +1,4 @@
-"""托管浏览器认证：状态机、凭证缓存与登录工作协程。"""
+"""托管认证：优先复用 EgoLite 登录态，其次回退托管 Chrome Profile 状态机。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .browser import BrowserBackend, BrowserSession, PlaywrightBrowserBackend
+from .ego import EgoLiteCookieSource, EgoLiteError
 from .models import (
     AuthDependencyError,
     AuthProfileLockedError,
@@ -30,8 +31,28 @@ from .validator import HttpSessionValidator, SessionValidator
 AUTH_COOKIE_NAMES = {"session", "user_token"}
 
 
+class _EgoSession:
+    """把 EgoLite Cookie 读取包装成与浏览器会话一致的协议，供登录轮询复用。"""
+
+    def __init__(self, source: EgoLiteCookieSource) -> None:
+        """保存 EgoLite 来源，读取动作在下一次 cookies() 时触发。"""
+        self._source = source
+
+    async def cookies(self) -> list[dict[str, Any]]:
+        """在线程中调用 ego-browser 子进程，避免阻塞事件循环。"""
+        return await asyncio.to_thread(self._source.read_cookies)
+
+    def is_closed(self) -> bool:
+        """EgoLite 会话不受本进程窗口生命周期影响，始终视为打开。"""
+        return False
+
+    async def close(self) -> None:
+        """EgoLite 路径没有需要释放的浏览器上下文，保持空实现。"""
+        return None
+
+
 class ManagedBrowserAuth:
-    """拥有托管Chrome Profile登录状态机与生命周期。"""
+    """拥有认证状态机：EgoLite 复用优先，托管 Chrome Profile 作为回退。"""
 
     def __init__(
         self,
@@ -42,20 +63,23 @@ class ManagedBrowserAuth:
         poll_interval: float = 1.0,
         session_validator: SessionValidator | None = None,
         system: str | None = None,
+        ego_source: EgoLiteCookieSource | None = None,
     ):
-        """注入后端、Profile路径、超时、轮询、验证器与系统标识。"""
+        """注入后端、Profile路径、超时、轮询、验证器、系统标识与 EgoLite 来源。"""
         self._backend_impl = backend
         self._profile_path = profile_dir
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._validator_impl = session_validator
         self._system = system
+        self._ego_source = ego_source
         self._state_lock = asyncio.Lock()
         self._browser_lock = asyncio.Lock()
         self._session_id: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._cached_header: str | None = None
         self._cached_names: list[str] = []
+        self._cached_source: str | None = None
         self._state: AuthStatus = "missing"
         self._message: str | None = None
 
@@ -98,12 +122,30 @@ class ManagedBrowserAuth:
             self._validator_impl = HttpSessionValidator()
         return self._validator_impl
 
+    def ego_available(self) -> bool:
+        """判断当前进程是否配置了可用的 EgoLite 会话来源。"""
+        return self._ego_source is not None and self._ego_source.binary is not None
+
+    def describe(self) -> dict[str, Any]:
+        """返回认证来源诊断信息，不包含任何 Cookie 值或路径细节。"""
+        payload: dict[str, Any] = {
+            "preferred": "ego_lite" if self.ego_available() else "managed_browser",
+            "egoLite": self._ego_source.describe() if self._ego_source else None,
+            "managedProfile": self._resolve_profile().name if self._platform_ok_for_profile() else None,
+        }
+        return payload
+
+    def _platform_ok_for_profile(self) -> bool:
+        """仅在 macOS 上指示存在托管 Profile 目录，避免非 Darwin 解析失败。"""
+        return self._is_supported_platform()
+
     def _snapshot(self) -> AuthSnapshot:
         """构建当前状态的安全AuthSnapshot快照。"""
+        source = self._cached_source or ("managed_browser" if self._state == "authenticated" else self._state)
         return AuthSnapshot(
             status=self._state,
             authenticated=self._state == "authenticated",
-            source="managed_browser" if self._state == "authenticated" else self._state,
+            source=source,
             cookie_names=list(self._cached_names),
             session_id=self._session_id,
             message=self._message,
@@ -138,7 +180,7 @@ class ManagedBrowserAuth:
         return self._snapshot().to_dict()
 
     async def status(self, session_id: str | None = None, *, probe_profile: bool = False) -> dict[str, Any]:
-        """报告状态；支持sessionId校验与Profile探测。"""
+        """报告状态；支持sessionId校验与来源探测。"""
         if session_id is not None and session_id != self._session_id:
             return AuthSnapshot("missing", False, "missing", [], session_id=session_id).to_dict()
         if probe_profile and self._state == "missing" and not self._cached_header:
@@ -146,8 +188,9 @@ class ManagedBrowserAuth:
         return self._snapshot().to_dict()
 
     async def start_login(self) -> dict[str, Any]:
-        """非阻塞启动可见登录worker；幂等，返回sessionId。"""
-        if self._reject_unsupported_platform():
+        """非阻塞启动登录：有 EgoLite 时在其中打开蓝湖页面，否则开托管 Chrome。"""
+        # 蓝湖：EgoLite 登录不依赖 macOS 托管 Profile
+        if not self.ego_available() and self._reject_unsupported_platform():
             return self._snapshot().to_dict()
         async with self._state_lock:
             if self._task and not self._task.done():
@@ -159,17 +202,31 @@ class ManagedBrowserAuth:
             await asyncio.sleep(0)
             return self._snapshot().to_dict()
 
-    async def resolve_cookie(self) -> CookieInfo:
-        """返回已验证CookieInfo：内存优先，其次无头Profile提取。"""
-        if self._reject_unsupported_platform():
+    async def _collect_from_ego(self) -> CookieInfo:
+        """从 EgoLite 读取并验证 Cookie，失败时返回未配置结果而不抛错。"""
+        if not self.ego_available():
             return CookieInfo(False, "", "missing", [])
-        if self._cached_header:
-            return CookieInfo(True, self._cached_header, "managed_browser", list(self._cached_names))
+        try:
+            cookies = await asyncio.to_thread(self._ego_source.read_cookies)  # type: ignore[union-attr]
+        except EgoLiteError:
+            return CookieInfo(False, "", "missing", [])
 
+        if not self._has_auth_cookie(cookies):
+            return CookieInfo(False, "", "missing", [])
+
+        allowed = filter_lanhu_cookies(cookies)
+        header = format_cookie_header(allowed)
+        try:
+            if not await self._resolve_validator().validate(header):
+                return CookieInfo(False, "", "missing", [])
+        except Exception:
+            return CookieInfo(False, "", "missing", [])
+
+        return CookieInfo(True, header, "ego_lite", [c["name"] for c in allowed])
+
+    async def _collect_from_profile(self) -> CookieInfo:
+        """以无头方式打开托管 Profile 读取并验证 Cookie。"""
         async with self._browser_lock:
-            if self._cached_header:
-                return CookieInfo(True, self._cached_header, "managed_browser", list(self._cached_names))
-
             profile = self._resolve_profile()
             if not (profile / PROFILE_MARKER).is_file():
                 return CookieInfo(False, "", "missing", [])
@@ -205,16 +262,36 @@ class ManagedBrowserAuth:
             except Exception:
                 return CookieInfo(False, "", "missing", [])
 
-            self._cached_header = header
-            self._cached_names = [c["name"] for c in allowed]
-            self._state = "authenticated"
-            self._message = None
-            return CookieInfo(True, header, "managed_browser", list(self._cached_names))
+            return CookieInfo(True, header, "managed_browser", [c["name"] for c in allowed])
+
+    async def resolve_cookie(self) -> CookieInfo:
+        """返回已验证CookieInfo：内存优先，其次 EgoLite，最后托管 Profile。"""
+        # 蓝湖：EgoLite 来源跨平台可用，只有回退托管 Chrome 时才校验平台
+        if not self.ego_available() and self._reject_unsupported_platform():
+            return CookieInfo(False, "", "missing", [])
+        if self._cached_header:
+            source = self._cached_source or "managed_browser"
+            return CookieInfo(True, self._cached_header, source, list(self._cached_names))  # type: ignore[arg-type]
+
+        info = await self._collect_from_ego()
+        if not info.configured:
+            info = await self._collect_from_profile()
+
+        if not info.configured:
+            return info
+
+        self._cached_header = info.cookie
+        self._cached_names = list(info.cookie_names)
+        self._cached_source = info.source
+        self._state = "authenticated"
+        self._message = None
+        return info
 
     def invalidate(self) -> None:
         """仅清除内存缓存；不触碰磁盘Profile。"""
         self._cached_header = None
         self._cached_names = []
+        self._cached_source = None
         if self._state == "authenticated":
             self._state = "expired"
 
@@ -233,6 +310,7 @@ class ManagedBrowserAuth:
 
         self._cached_header = None
         self._cached_names = []
+        self._cached_source = None
 
         async with self._browser_lock:
             profile = self._resolve_profile()
@@ -269,59 +347,31 @@ class ManagedBrowserAuth:
 # 内部登录worker
 # ---- 认证状态机与内部方法 ----
 
+    async def _open_login_surface(self) -> BrowserSession | None:
+        """优先在 EgoLite 打开蓝湖页面复用登录态，否则开可见托管 Chrome。"""
+        if self.ego_available():
+            try:
+                await asyncio.to_thread(self._ego_source.open_login_page, "https://lanhuapp.com/dashboard/")  # type: ignore[union-attr]
+            except EgoLiteError:
+                pass
+            return _EgoSession(self._ego_source)  # type: ignore[arg-type]
+
+        profile = self._resolve_profile()
+        ensure_owned_profile(profile)
+        return await self._resolve_backend().open(profile, headless=False)
+
     async def _login_worker(self) -> None:
-        """打开可见Chrome、轮询Cookie、通过蓝湖账号端点验证并缓存会话头。"""
+        """轮询登录来源的 Cookie，通过蓝湖账号端点验证后缓存会话头。"""
         session: BrowserSession | None = None
+        # 蓝湖：托管 Chrome 的可见会话全程持有浏览器锁，EgoLite 不占锁
         try:
-            profile = self._resolve_profile()
-            ensure_owned_profile(profile)
-            async with self._browser_lock:
-                try:
-                    session = await self._resolve_backend().open(profile, headless=False)
-                    self._state = "waiting_for_user"
-                    deadline = asyncio.get_event_loop().time() + self._timeout
-
-                    while True:
-                        remaining = deadline - asyncio.get_event_loop().time()
-                        if remaining <= 0:
-                            self._state = "timed_out"
-                            self._message = "Login timed out."
-                            return
-
-                        try:
-                            cookies = await asyncio.wait_for(session.cookies(), min(self._poll_interval, remaining))
-                        except asyncio.TimeoutError:
-                            continue
-
-                        if session.is_closed():
-                            self._state = "cancelled"
-                            self._message = "Browser window was closed before login."
-                            return
-
-                        if self._has_auth_cookie(cookies):
-                            allowed = filter_lanhu_cookies(cookies)
-                            header = format_cookie_header(allowed)
-                            try:
-                                if await self._resolve_validator().validate(header):
-                                    self._cached_header = header
-                                    self._cached_names = [c["name"] for c in allowed]
-                                    self._state = "authenticated"
-                                    self._message = None
-                                    return
-                            except Exception:
-                                pass  # 蓝湖：验证器错误——继续轮询
-                            # 蓝湖：过期或否定——继续轮询
-
-                        await asyncio.sleep(self._poll_interval)
-                finally:
-                    # 蓝湖：在持有锁期间始终调用close — even if externally
-                    # 蓝湖：已关闭但驱动可能尚未停止
-                    if session is not None:
-                        try:
-                            await session.close()
-                        except Exception:
-                            pass
-
+            if self.ego_available():
+                session = await self._open_login_surface()
+                await self._poll_session(session)
+            else:
+                async with self._browser_lock:
+                    session = await self._open_login_surface()
+                    await self._poll_session(session)
         except AuthDependencyError:
             self._state = "dependency_missing"
             self._message = self._safe_dependency_message()
@@ -334,6 +384,52 @@ class ManagedBrowserAuth:
         except Exception:
             self._state = "failed"
             self._message = self._safe_failure_message()
+        finally:
+            # 蓝湖：托管 Chrome 需要在持锁路径外关闭；EgoLite 会话为空实现
+            if session is not None:
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+
+    async def _poll_session(self, session: BrowserSession) -> None:
+        """在给定会话上轮询 Cookie，验证通过后缓存会话头并置为已认证。"""
+        self._state = "waiting_for_user"
+        deadline = asyncio.get_event_loop().time() + self._timeout
+
+        while True:
+            remaining = deadline - asyncio.get_event_loop().time()
+            if remaining <= 0:
+                self._state = "timed_out"
+                self._message = "Login timed out."
+                return
+
+            try:
+                cookies = await asyncio.wait_for(session.cookies(), min(self._poll_interval, remaining))
+            except asyncio.TimeoutError:
+                continue
+
+            if session.is_closed():
+                self._state = "cancelled"
+                self._message = "Browser window was closed before login."
+                return
+
+            if self._has_auth_cookie(cookies):
+                allowed = filter_lanhu_cookies(cookies)
+                header = format_cookie_header(allowed)
+                try:
+                    if await self._resolve_validator().validate(header):
+                        self._cached_header = header
+                        self._cached_names = [c["name"] for c in allowed]
+                        self._cached_source = "ego_lite" if isinstance(session, _EgoSession) else "managed_browser"
+                        self._state = "authenticated"
+                        self._message = None
+                        return
+                except Exception:
+                    pass  # 蓝湖：验证器错误——继续轮询
+                # 蓝湖：过期或否定——继续轮询
+
+            await asyncio.sleep(self._poll_interval)
 
 
 # ---- 认证状态机与内部方法 ----
@@ -343,9 +439,14 @@ class ManagedBrowserAuth:
 _managed_auth: ManagedBrowserAuth | None = None
 
 
+def build_default_auth() -> ManagedBrowserAuth:
+    """构建生产默认认证：探测 EgoLite，可用时优先复用其登录态。"""
+    return ManagedBrowserAuth(ego_source=EgoLiteCookieSource.detect())
+
+
 def get_managed_auth() -> ManagedBrowserAuth:
     """返回进程级ManagedBrowserAuth单例。"""
     global _managed_auth
     if _managed_auth is None:
-        _managed_auth = ManagedBrowserAuth()
+        _managed_auth = build_default_auth()
     return _managed_auth

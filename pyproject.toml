@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lanhu-design-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "Android-first MCP server for reading Lanhu design specs and exporting UI restoration context"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -31,9 +31,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/blantian/lanhu-design-mcp"
-Repository = "https://github.com/blantian/lanhu-design-mcp"
-Issues = "https://github.com/blantian/lanhu-design-mcp/issues"
+Homepage = "https://github.com/xiaoliuzhuan666/lanhu-design-mcp"
+Repository = "https://github.com/xiaoliuzhuan666/lanhu-design-mcp"
+Upstream = "https://github.com/blantian/lanhu-design-mcp"
 
 [project.optional-dependencies]
 dev = [

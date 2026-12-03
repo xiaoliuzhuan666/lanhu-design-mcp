@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-CookieSource = Literal["managed_browser", "missing"]
+CookieSource = Literal["ego_lite", "managed_browser", "missing"]
 
 AuthStatus = Literal[
     "missing",
+    "ego_unavailable",
     "starting",
     "waiting_for_user",
     "authenticated",

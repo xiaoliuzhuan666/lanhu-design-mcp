@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from lanhu_design_mcp.auth.manager import ManagedBrowserAuth
+
 
 class TestServerDispatch:
     def test_no_args_starts_mcp(self):
@@ -19,8 +21,9 @@ class TestServerDispatch:
 
 class TestAuthStatus:
     def test_auth_status_authenticated_returns_0(self, capsys):
-        auth = AsyncMock()
+        auth = AsyncMock(spec=ManagedBrowserAuth)
         auth.status.return_value = {"status": "authenticated", "authenticated": True, "cookieNames": ["session"]}
+        auth.describe.return_value = {"preferred": "ego_lite", "egoLite": None, "managedProfile": None}
 
         with patch("lanhu_design_mcp.cli.get_managed_auth", return_value=auth):
             from lanhu_design_mcp import cli
@@ -33,8 +36,9 @@ class TestAuthStatus:
         assert "session=" not in out
 
     def test_auth_status_missing_returns_1(self, capsys):
-        auth = AsyncMock()
+        auth = AsyncMock(spec=ManagedBrowserAuth)
         auth.status.return_value = {"status": "missing", "authenticated": False}
+        auth.describe.return_value = {"preferred": "ego_lite", "egoLite": None, "managedProfile": None}
 
         with patch("lanhu_design_mcp.cli.get_managed_auth", return_value=auth):
             from lanhu_design_mcp import cli
@@ -46,8 +50,9 @@ class TestAuthStatus:
 
     @pytest.mark.parametrize("status", ["expired", "cancelled", "timed_out", "dependency_missing", "profile_locked", "failed"])
     def test_auth_status_non_ok_returns_1(self, status):
-        auth = AsyncMock()
+        auth = AsyncMock(spec=ManagedBrowserAuth)
         auth.status.return_value = {"status": status, "authenticated": False}
+        auth.describe.return_value = {"preferred": "ego_lite", "egoLite": None, "managedProfile": None}
 
         with patch("lanhu_design_mcp.cli.get_managed_auth", return_value=auth):
             from lanhu_design_mcp import cli
@@ -57,7 +62,7 @@ class TestAuthStatus:
 
 class TestAuthLogin:
     def test_auth_login_waits_terminal_state(self):
-        auth = AsyncMock()
+        auth = AsyncMock(spec=ManagedBrowserAuth)
         auth.start_login.return_value = {"status": "waiting_for_user", "sessionId": "x"}
         auth.wait_for_terminal_state = AsyncMock()
         auth.status.return_value = {"status": "authenticated", "authenticated": True}
@@ -72,7 +77,7 @@ class TestAuthLogin:
         assert ret == 0
 
     def test_auth_login_returns_1_on_failure(self, capsys):
-        auth = AsyncMock()
+        auth = AsyncMock(spec=ManagedBrowserAuth)
         auth.start_login.return_value = {"status": "waiting_for_user", "sessionId": "x"}
         auth.wait_for_terminal_state = AsyncMock()
         auth.status.return_value = {"status": "cancelled", "authenticated": False}
@@ -86,7 +91,7 @@ class TestAuthLogin:
 
 class TestAuthLogout:
     def test_auth_logout_without_confirm_returns_1_no_deletion(self):
-        auth = AsyncMock()
+        auth = AsyncMock(spec=ManagedBrowserAuth)
         auth.logout.return_value = {"status": "confirmation_required"}
         with patch("lanhu_design_mcp.cli.get_managed_auth", return_value=auth):
             from lanhu_design_mcp import cli
@@ -95,7 +100,7 @@ class TestAuthLogout:
         assert ret == 1
 
     def test_auth_logout_with_confirm_returns_0(self):
-        auth = AsyncMock()
+        auth = AsyncMock(spec=ManagedBrowserAuth)
         auth.logout.return_value = {"status": "logged_out"}
         with patch("lanhu_design_mcp.cli.get_managed_auth", return_value=auth):
             from lanhu_design_mcp import cli
@@ -118,7 +123,7 @@ class TestInvalidUsage:
         ["auth", "logout", "--confirm", "extra"],
     ])
     def test_invalid_auth_args_return_2_and_no_auth_call(self, args):
-        auth = AsyncMock()
+        auth = AsyncMock(spec=ManagedBrowserAuth)
         with patch("lanhu_design_mcp.cli.get_managed_auth", return_value=auth):
             from lanhu_design_mcp import cli
             ret = cli.main(args)
@@ -140,7 +145,7 @@ class TestInvalidUsage:
 
 class TestSafeExceptionOutput:
     def test_exception_prints_safe_json_to_stderr(self, capsys):
-        auth = AsyncMock()
+        auth = AsyncMock(spec=ManagedBrowserAuth)
         auth.status.side_effect = RuntimeError("secret-token=abc")
 
         with patch("lanhu_design_mcp.cli.get_managed_auth", return_value=auth):

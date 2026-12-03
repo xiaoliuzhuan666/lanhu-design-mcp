@@ -43,13 +43,15 @@ async def test_auth_logout_confirm_forwarded():
 
 
 @pytest.mark.asyncio
-async def test_health_reports_only_managed_auth_metadata():
+async def test_health_reports_auth_source_without_credentials():
     auth = Mock()
     auth.status_now.return_value = AuthSnapshot("missing", False, "missing", []).to_dict()
+    auth.describe.return_value = {"preferred": "ego_lite", "egoLite": None, "managedProfile": None}
     with patch("lanhu_design_mcp.server.get_managed_auth", return_value=auth):
         from lanhu_design_mcp.server import lanhu_health_check
         result = await lanhu_health_check()
-    assert set(result) == {"sdk", "tools", "managedAuth"}
+    assert set(result) == {"sdk", "tools", "managedAuth", "authSource"}
+    assert result["authSource"]["preferred"] == "ego_lite"
     assert result["sdk"] == "fastmcp"
     assert "lanhu_auth_login" in result["tools"]
     assert "lanhu_auth_status" in result["tools"]
@@ -73,7 +75,7 @@ class TestServerJson:
     def test_valid_json(self):
         data = json.loads(Path("server.json").read_text())
         assert data["name"] == "io.github.blantian/lanhu-design-mcp"
-        assert data["version"] == "0.2.0"
+        assert data["version"] == "0.3.0"
         assert "$schema" in data
 
     def test_description_length(self):
@@ -90,7 +92,7 @@ class TestServerJson:
         pkg = data["packages"][0]
         assert pkg["identifier"] == "lanhu-design-mcp"
         assert pkg["registryType"] == "pypi"
-        assert pkg["version"] == "0.2.0"
+        assert pkg["version"] == "0.3.0"
         assert pkg["transport"]["type"] == "stdio"
 
     def test_package_has_no_environment_variables(self):
@@ -156,7 +158,7 @@ class TestDocs:
 
 
 class TestReleaseIdentity:
-    def test_public_metadata_uses_blantian(self):
+    def test_metadata_preserves_upstream_identity_and_links_to_fork(self):
         server = json.loads(Path("server.json").read_text())
         assert server["name"] == "io.github.blantian/lanhu-design-mcp"
         assert server["repository"]["url"] == "https://github.com/blantian/lanhu-design-mcp"
@@ -165,9 +167,8 @@ class TestReleaseIdentity:
         assert "<!-- mcp-name: io.github.blantian/lanhu-design-mcp -->" in readme
 
         pyproject = Path("pyproject.toml").read_text()
-        assert 'Homepage = "https://github.com/blantian/lanhu-design-mcp"' in pyproject
-        assert 'Repository = "https://github.com/blantian/lanhu-design-mcp"' in pyproject
-        assert 'Issues = "https://github.com/blantian/lanhu-design-mcp/issues"' in pyproject
+        assert 'Repository = "https://github.com/xiaoliuzhuan666/lanhu-design-mcp"' in pyproject
+        assert 'Upstream = "https://github.com/blantian/lanhu-design-mcp"' in pyproject
         assert "buluesky@example.com" not in pyproject
 
         changelog = Path("CHANGELOG.md").read_text()

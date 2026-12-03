@@ -1,8 +1,8 @@
-# lanhu-design-mcp v0.2.0 架构设计
+# lanhu-design-mcp v0.3.0 架构设计
 
 ## 目标
 
-v0.2.0 对认证、设计处理和测试代码按职责重组，清除旧认证方案、历史任务文档、生成物和无引用代码。重构不改变 MCP 工具、CLI、stdio 传输或返回数据契约。
+v0.3.0 在 v0.2.0 的分层之上新增 EgoLite 会话来源：MCP 进程优先复用 ego lite 里已登录的蓝湖账号，托管 Chrome Profile 降级为回退。MCP 工具名、参数、stdio 传输与返回结构保持不变，认证来源通过 `source` / `authSource` 字段显式暴露。
 
 ## 生产代码结构
 
@@ -12,8 +12,10 @@ src/lanhu_design_mcp/
 ├── cli.py
 ├── server.py
 ├── client.py
+├── netenv.py
 ├── auth/
 │   ├── __init__.py
+│   ├── ego.py
 │   ├── models.py
 │   ├── profile.py
 │   ├── validator.py
@@ -33,9 +35,11 @@ src/lanhu_design_mcp/
 - `server.py`：声明八个 MCP 工具并以前台 stdio 启动。
 - `cli.py`：启动服务器，分派认证命令。
 - `client.py`：访问蓝湖 HTTP API，分类认证响应并管理请求生命周期。
+- `netenv.py`：请求前的代理环境规范化，避免 httpx 解析 `NO_PROXY` 中的 `[::1]` 失败而误判登录态。
 
 ### 认证模块
 
+- `auth/ego.py`：EgoLite 会话来源。用 `ego-browser nodejs` 在同一浏览器上下文里读取 `Network.getCookies`，通过临时文件把 Cookie 交回 Python 进程；不启动新浏览器、不占额外 Profile。
 - `auth/models.py`：认证状态、凭据模型、客户端设置和安全错误类型。
 - `auth/profile.py`：托管 Profile 路径、所有权、Cookie 过滤与 Header 构造。
 - `auth/validator.py`：验证蓝湖账号会话。

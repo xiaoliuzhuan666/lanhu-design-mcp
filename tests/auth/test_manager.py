@@ -828,3 +828,182 @@ class TestMacOSOnlyBoundary:
         assert auth.status_now()["status"] == "unsupported_platform"
         assert not (tmp_path / "profile").exists()
         backend.open.assert_not_called()
+
+
+# ===========================================================================
+# EgoLite 来源优先：可用时不再打开托管 Chrome
+# ===========================================================================
+
+
+class FakeEgoSource:
+    """假 EgoLite 来源：按构造的 Cookie 列表返回，并记录调用次数。"""
+
+    def __init__(self, cookies=None, error=None):
+        self._cookies = cookies or []
+        self._error = error
+        self.read_count = 0
+        self.open_count = 0
+        self.binary = Path("/bin/sh")
+
+    def describe(self):
+        """返回固定来源诊断信息，供 describe() 断言使用。"""
+        return {"backend": "ego_lite", "binary": "/bin/sh", "space": "lanhu-design-mcp"}
+
+    def read_cookies(self):
+        """返回 EgoLite 已登录 Cookie，必要时抛出配置的错误。"""
+        self.read_count += 1
+        if self._error:
+            raise self._error
+        return list(self._cookies)
+
+    def open_login_page(self, url="https://lanhuapp.com/dashboard/"):
+        """记录打开登录页的调用，返回空间标识。"""
+        self.open_count += 1
+        return {"spaceId": 1, "url": url, "opened": url}
+
+
+class TestEgoLitePreference:
+    @pytest.mark.asyncio
+    async def test_resolve_cookie_uses_ego_and_skips_managed_browser(self, tmp_path):
+        backend = FakeBackend(cookies=[LANHU_SESSION])
+        ego = FakeEgoSource(cookies=[LANHU_SESSION, LANHU_USER_TOKEN, OTHER_COOKIE])
+        auth = ManagedBrowserAuth(
+        backend=backend,
+        profile_dir=tmp_path / "profile",
+        ego_source=ego,
+        session_validator=FakeSessionValidator(valid=True),
+    )
+
+        info = await auth.resolve_cookie()
+
+        assert info.configured is True
+        assert info.source == "ego_lite"
+        assert info.cookie == "session=abc123; user_token=tok"
+        assert backend.open_count == 0
+
+    @pytest.mark.asyncio
+    async def test_resolve_cookie_falls_back_to_profile_when_ego_has_no_auth(self, tmp_path):
+        profile = tmp_path / "profile"
+        ensure_owned_profile(profile)
+        backend = FakeBackend(cookies=[LANHU_SESSION])
+        ego = FakeEgoSource(cookies=[OTHER_COOKIE])
+        auth = _auth(backend=backend, profile_dir=profile, ego_source=ego)
+
+        info = await auth.resolve_cookie()
+
+        assert info.source == "managed_browser"
+        assert backend.open_count == 1
+
+    @pytest.mark.asyncio
+    async def test_ego_read_error_falls_back_to_profile(self, tmp_path):
+        from lanhu_design_mcp.auth.ego import EgoLiteError
+
+        profile = tmp_path / "profile"
+        ensure_owned_profile(profile)
+        backend = FakeBackend(cookies=[LANHU_SESSION])
+        ego = FakeEgoSource(error=EgoLiteError("ego-browser 读取超时"))
+        auth = _auth(backend=backend, profile_dir=profile, ego_source=ego)
+
+        info = await auth.resolve_cookie()
+
+        assert info.source == "managed_browser"
+        assert backend.open_count == 1
+
+    @pytest.mark.asyncio
+    async def test_invalid_ego_session_falls_back_to_profile(self, tmp_path):
+        profile = tmp_path / "profile"
+        ensure_owned_profile(profile)
+        backend = FakeBackend(cookies=[LANHU_SESSION])
+        ego = FakeEgoSource(cookies=[LANHU_SESSION])
+        auth = _auth(
+            backend=backend,
+            profile_dir=profile,
+            ego_source=ego,
+            session_validator=FakeSessionValidator(valid=False),
+        )
+
+        assert (await auth.resolve_cookie()).configured is False
+        assert backend.open_count == 1
+
+    @pytest.mark.asyncio
+    async def test_cached_ego_cookie_reuses_memory_without_rescan(self, tmp_path):
+        ego = FakeEgoSource(cookies=[LANHU_SESSION])
+        auth = ManagedBrowserAuth(
+        backend=FakeBackend(),
+        profile_dir=tmp_path / "profile",
+        ego_source=ego,
+        session_validator=FakeSessionValidator(valid=True),
+    )
+
+        await auth.resolve_cookie()
+        await auth.resolve_cookie()
+
+        assert ego.read_count == 1
+
+    @pytest.mark.asyncio
+    async def test_status_reports_ego_source_after_authenticating(self, tmp_path):
+        ego = FakeEgoSource(cookies=[LANHU_SESSION])
+        auth = ManagedBrowserAuth(
+        backend=FakeBackend(),
+        profile_dir=tmp_path / "profile",
+        ego_source=ego,
+        session_validator=FakeSessionValidator(valid=True),
+    )
+
+        await auth.resolve_cookie()
+        status = await auth.status()
+
+        assert status["status"] == "authenticated"
+        assert status["source"] == "ego_lite"
+
+    @pytest.mark.asyncio
+    async def test_start_login_opens_ego_page_and_authenticates(self, tmp_path):
+        backend = FakeBackend(cookies=[LANHU_SESSION])
+        ego = FakeEgoSource(cookies=[LANHU_SESSION])
+        auth = ManagedBrowserAuth(
+            backend=backend,
+            profile_dir=tmp_path / "profile",
+            ego_source=ego,
+            poll_interval=0.01,
+            timeout=1,
+            session_validator=FakeSessionValidator(valid=True),
+        )
+
+        await auth.start_login()
+        await auth.wait_for_terminal_state()
+
+        assert ego.open_count == 1
+        assert backend.open_count == 0
+        assert (await auth.status())["source"] == "ego_lite"
+
+    @pytest.mark.asyncio
+    async def test_ego_source_bypasses_macos_only_platform_gate(self, tmp_path):
+        ego = FakeEgoSource(cookies=[LANHU_SESSION])
+        auth = ManagedBrowserAuth(
+        backend=FakeBackend(),
+        profile_dir=tmp_path / "profile",
+        system="Linux",
+        ego_source=ego,
+        session_validator=FakeSessionValidator(valid=True),
+    )
+
+        info = await auth.resolve_cookie()
+
+        assert info.source == "ego_lite"
+
+    @pytest.mark.asyncio
+    async def test_describe_prefers_ego_when_available(self, tmp_path):
+        auth = ManagedBrowserAuth(
+            backend=FakeBackend(),
+            profile_dir=tmp_path / "profile",
+            ego_source=FakeEgoSource(),
+            session_validator=FakeSessionValidator(valid=True),
+        )
+        described = auth.describe()
+        assert described["preferred"] == "ego_lite"
+        assert described["egoLite"]["backend"] == "ego_lite"
+
+    @pytest.mark.asyncio
+    async def test_describe_prefers_managed_browser_without_ego(self, tmp_path):
+        auth = ManagedBrowserAuth(backend=FakeBackend(), profile_dir=tmp_path / "profile")
+        assert auth.describe()["preferred"] == "managed_browser"

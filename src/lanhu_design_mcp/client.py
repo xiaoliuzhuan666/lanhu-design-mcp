@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from .auth.models import Settings
+from .netenv import sanitize_proxy_env
 
 if TYPE_CHECKING:
     from .design.url import LanhuUrl
@@ -56,6 +57,8 @@ class LanhuClient:
         if not settings.lanhu_cookie:
             raise LanhuAuthRequiredError()
         self.settings = settings
+        # 蓝湖：清掉 httpx 无法解析的代理条目，否则所有请求都会抛 InvalidURL
+        sanitize_proxy_env()
         self.client = httpx.AsyncClient(
             timeout=settings.http_timeout,
             follow_redirects=True,

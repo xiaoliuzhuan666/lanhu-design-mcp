@@ -66,6 +66,7 @@ jobs:
 
   publish-to-pypi:
     name: Publish distributions to PyPI
+    if: github.repository == 'blantian/lanhu-design-mcp'
     needs: build-distributions
     runs-on: ubuntu-latest
     environment:

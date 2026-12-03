@@ -16,7 +16,8 @@ mcp = FastMCP("Lanhu Design MCP")
 
 @mcp.tool()
 async def lanhu_health_check() -> dict:
-    """返回本地配置状态，不访问网络且不暴露 Cookie 值。"""
+    """返回本地认证来源与配置状态，不访问网络且不暴露 Cookie 值。"""
+    auth = get_managed_auth()
     return {
         "sdk": "fastmcp",
         "tools": [
@@ -29,7 +30,8 @@ async def lanhu_health_check() -> dict:
             "lanhu_auth_status",
             "lanhu_auth_logout",
         ],
-        "managedAuth": get_managed_auth().status_now(),
+        "managedAuth": auth.status_now(),
+        "authSource": auth.describe(),
     }
 
 
